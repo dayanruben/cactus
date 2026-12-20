@@ -1,74 +1,59 @@
-name: Deploy Docs
+name: Deploy Documentation
 
 on:
   push:
     branches: [main]
-    paths:
-      - docs/**
-      - blog/**
-      - assets/**
-      - mkdocs.yml
-      - CACTUS_VERSION
-      - CONTRIBUTING.md
-      - DCO.md
-      - .github/assemble-docs.sh
-      - .github/docs-overrides/**
-      - .github/workflows/docs.yml
-      - python/README.md
-      - apple/README.md
-      - android/README.md
-      - bindings/flutter/README.md
-      - bindings/kotlin/README.md
-      - bindings/react-native/README.md
-      - bindings/rust/README.md
-      - bindings/swift/README.md
-      - README.md
-  workflow_call:
-    inputs:
-      version:
-        type: string
-        required: false
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
 
 concurrency:
-  group: docs-deploy
+  group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          ref: main
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install "mkdocs==1.6.1" "mkdocs-material==9.7.5" "mike==2.1.4"
+      - name: Install MkDocs Material
+        run: pip install --no-cache-dir mkdocs-material
 
-      - name: Build and deploy docs
+      - name: Prepare static assets and build MkDocs site
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          TAG="${{ inputs.version || '' }}"
-          [ -z "$TAG" ] && TAG=$(cat CACTUS_VERSION | tr -d '[:space:]')
-          bash .github/assemble-docs.sh "$TAG"
-          mike deploy "$TAG" latest --update-aliases --push
-          mike set-default latest --push
+          mkdir -p docs/assets
+          cp assets/banner.png docs/assets/banner.png
+          mkdocs build --strict
+          touch site/.nojekyll
 
-          git checkout gh-pages
-          echo "docs.cactuscompute.com" > CNAME
-          git add CNAME
-          git commit -m "Preserve CNAME for custom domain" --allow-empty || true
-          git push origin gh-pages
-          git checkout -
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

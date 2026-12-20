@@ -1,112 +1,122 @@
-site_name: Cactus Docs
-site_url: https://docs.cactuscompute.com/
-site_description: "Low-latency AI engine for mobile devices and wearables"
-site_author: Cactus Compute
-repo_url: https://github.com/cactus-compute/cactus
-repo_name: cactus-compute/cactus
-
-docs_dir: site_docs
+site_name: Jacobi
+site_description: A machine learning framework for Rust compiled via XLA and PJRT
+site_url: https://cactus-compute.github.io/jacobi/
+repo_name: cactus-compute/jacobi
+repo_url: https://github.com/cactus-compute/jacobi
+edit_uri: edit/main/docs/
 
 theme:
   name: material
-  custom_dir: .github/docs-overrides
-  logo: assets/logo_white.png
-  favicon: assets/logo_white.png
-  font: false
+  custom_dir: overrides
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: white
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
   features:
+    - navigation.instant
+    - navigation.instant.progress
+    - navigation.tracking
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
-    - navigation.expand
+    - navigation.indexes
+    - navigation.path
     - navigation.top
     - navigation.footer
+    - toc.follow
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
     - search.suggest
     - search.highlight
-    - content.code.copy
-    - content.tabs.link
-    - toc.follow
-  palette:
-    - scheme: slate
-      primary: black
-      accent: white
-      toggle:
-        icon: material/brightness-4
-        name: Switch to light mode
-    - scheme: default
-      primary: black
-      accent: black
-      toggle:
-        icon: material/brightness-7
-        name: Switch to dark mode
+
+extra_css:
+  - stylesheets/extra.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/cactus-compute/jacobi
 
 markdown_extensions:
-  - pymdownx.highlight:
-      anchor_linenums: true
-  - pymdownx.superfences
-  - pymdownx.tabbed:
-      alternate_style: true
   - admonition
-  - pymdownx.details
   - attr_list
+  - md_in_html
+  - pymdownx.details
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
-  - md_in_html
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
   - toc:
       permalink: true
-  - tables
-  - pymdownx.inlinehilite
-  - pymdownx.snippets:
-      base_path: [site_docs]
-  - pymdownx.arithmatex:
-      generic: true
-
-plugins:
-  - search
-
-extra:
-  version:
-    provider: mike
-    default: latest
-  social:
-    - icon: fontawesome/brands/github
-      link: https://github.com/cactus-compute/cactus
-    - icon: fontawesome/brands/reddit
-      link: https://www.reddit.com/r/cactuscompute/
-
-extra_javascript:
-  - javascripts/mathjax.js
-  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
-
-extra_css:
-  - stylesheets/custom.css
 
 nav:
   - Home: index.md
-  - Quickstart: docs/quickstart.md
-  - Choose Your Binding: docs/choose-bindings.md
-  - Bindings:
-    - React Native: react-native/README.md
-    - Python: python/README.md
-    - Swift: swift/README.md
-    - Kotlin: kotlin/README.md
-    - Flutter: flutter/README.md
-    - Rust: rust/README.md
-  - Core APIs:
-    - Engine API: docs/cactus_engine.md
-    - Graph API: docs/cactus_graph.md
-    - Kernels: docs/cactus_kernels.md
-    - Index API: docs/cactus_index.md
-  - Cactus Quants: docs/cactus_quants.md
-  - Hybrid Inference: docs/cactus_hybrid.md
-  - Guides:
-    - Fine-tuning & Deployment: docs/finetuning.md
-    - Runtime Compatibility: docs/compatibility.md
-  - Contributing: CONTRIBUTING.md
-  - Blog:
-    - All Posts: blog/README.md
-    - "TurboQuant-H": blog/turboquant-h.md
-    - "Gemma 4 on Cactus": blog/gemma4.md
-    - Hybrid Transcription: blog/hybrid_transcription.md
-    - "LFM2-24B on Mac": blog/lfm2_24b_a2b.md
-    - "Parakeet CTC 1.1B": blog/parakeet.md
-    - "LFM-2.5-350m": blog/lfm2.5_350m.md
+  - Guide:
+      - guide/index.md
+      - Start Here:
+          - Getting Started: getting-started.md
+          - Notebooks: guide/notebooks.md
+          - Hardware Backends: guide/backends.md
+      - Core Concepts:
+          - Tensors and Randomness: guide/tensors.md
+          - Transforms: guide/transforms.md
+          - Models and Optimizers: guide/models.md
+          - Mixed Precision: guide/precision.md
+          - Distributed Training: guide/distributed.md
+      - Ecosystem and Deployment:
+          - Hugging Face: guide/huggingface.md
+          - Export and Serving: guide/export.md
+          - Data Formats and Plotting: guide/io.md
+  - Examples:
+      - examples/index.md
+      - Model Walkthroughs:
+          - MLP and Fused Epochs: examples/mlp.md
+          - CNN Image Classifier: examples/cnn.md
+          - Vision Transformer: examples/vit.md
+          - Mini GPT: examples/gpt.md
+          - Pretrained Qwen2.5 (HF): examples/qwen.md
+      - RL, Diffusion, and Speech:
+          - Diffusion Transformer (Flow Matching): examples/diffusion.md
+          - Streaming Speech-to-Speech: examples/speech_to_speech.md
+          - Batched Rollout and GRPO: examples/grpo.md
+          - Actor-Critic PPO with GAE: examples/ppo.md
+      - Distributed and Scale:
+          - Gemma-4-E4B (7.4B FP8): examples/gemma4_e4b.md
+          - Distributed Inkling-2-Mini (26B MoE): examples/inkling_mini_2_26b.md
+          - Multi-Node DeepSeek-V4-Flash (283B MoE): examples/deepseek_v4_flash.md
+      - Performance:
+          - Low-Rank Training (efficient_grad): examples/efficient_grad.md
+          - Hardware Benchmark: examples/benchmark.md
+  - API Reference:
+      - Overview: api-reference/index.md
+      - Tensors, Dtypes, and RNG: api-reference/tensor.md
+      - Transforms and Distributed: api-reference/transforms.md
+      - Modules and Neural Networks: api-reference/nn.md
+      - Optimizers and Schedules: api-reference/optim.md
+      - Runtime, FFI, Hub, and I/O: api-reference/runtime-and-io.md
