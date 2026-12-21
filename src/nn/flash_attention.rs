@@ -1402,12 +1402,57 @@ mod fmha_tests {
         (docs, chunks)
     }
 
+    fn output_window_mask(
+        b: usize,
+        t: usize,
+        docs: &[(usize, usize, usize)],
+        chunks: &[Vec<usize>],
+        window: usize,
+    ) -> (Tensor, Tensor) {
+        let (mut doc, mut pre, mut chunk) =
+            (vec![-1i32; b * t], vec![false; b * t], vec![0; b * t]);
+        let mut split = vec![false; b * t];
+        for (i, (&(s0, p, l), lens)) in docs.iter().zip(chunks).enumerate() {
+            doc[s0..s0 + l].fill(i as i32);
+            pre[s0..s0 + p].fill(true);
+            split[s0..s0 + l].fill(lens.len() > 1);
+            let mut at = s0;
+            for (c, &n) in lens.iter().enumerate() {
+                chunk[at..at + n].fill(c);
+                at += n;
+            }
+        }
+        let mut allowed = vec![false; b * t * t];
+        for row in 0..b {
+            for i in 0..t {
+                for j in 0..t {
+                    let (qi, kj) = (row * t + i, row * t + j);
+                    let same = doc[qi] >= 0 && doc[qi] == doc[kj];
+                    let seen = if pre[qi] {
+                        pre[kj]
+                            && chunk[kj] <= chunk[qi]
+                            && (!split[qi] || j > i || i - j < window)
+                    } else {
+                        j <= i && i - j < window
+                    };
+                    allowed[(row * t + i) * t + j] = same && seen;
+                }
+            }
+        }
+        let keep: Vec<bool> = doc.iter().map(|&d| d >= 0).collect();
+        (
+            Tensor::from_bool(&allowed, &[b, 1, t, t]),
+            Tensor::from_bool(&keep, &[b, t, 1, 1]),
+        )
+    }
+
     /// `[B, 1, T, T]` mask of chunked prefix-LM attention, built token by token.
     fn chunked_mask(
         b: usize,
         t: usize,
         docs: &[(usize, usize, usize)],
         chunks: &[Vec<usize>],
+        window: usize,
     ) -> (Tensor, Tensor) {
         let (mut doc, mut pre, mut chunk) =
             (vec![-1i32; b * t], vec![false; b * t], vec![0; b * t]);
@@ -1427,9 +1472,11 @@ mod fmha_tests {
                     let (qi, kj) = (row * t + i, row * t + j);
                     let same = doc[qi] >= 0 && doc[qi] == doc[kj];
                     let seen = if pre[qi] {
-                        pre[kj] && chunk[kj] <= chunk[qi]
+                        pre[kj]
+                            && chunk[kj] <= chunk[qi]
+                            && (window == 0 || i.abs_diff(j) <= window / 2)
                     } else {
-                        j <= i
+                        j <= i && (window == 0 || i - j < window)
                     };
                     allowed[(row * t + i) * t + j] = same && seen;
                 }
@@ -1517,7 +1564,7 @@ mod fmha_tests {
         crate::rng::manual_seed(11);
         let (b, t) = (2, 64);
         let (docs, chunks) = chunked_case();
-        let mask = chunked_mask(b, t, &docs, &chunks);
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
         for band in [0, 8] {
             let layout = Documents::chunked(
                 b,
@@ -1654,7 +1701,7 @@ mod fmha_tests {
         // band are not the band's)
         assert_eq!(Documents::band_blocks(&docs, &lens, 8), 7);
         let every = BandChunks::new(b * t, 8, &chunks);
-        let room = BandChunks::in_room(b * t, 8, &chunks, 9);
+        let room = BandChunks::in_room(b * t, 8, &chunks, 9, usize::MAX);
         let scale = 1.0 / (d as f64).sqrt();
         let (q, k, v) = (
             crate::rng::randn(&[b, t, h_q, d]),
@@ -1685,7 +1732,7 @@ mod fmha_tests {
     #[test]
     #[should_panic(expected = "past its room")]
     fn test_band_chunks_past_their_room_panic() {
-        BandChunks::in_room(80, 8, &[(1, 6), (8, 5), (30, 7)], 3);
+        BandChunks::in_room(80, 8, &[(1, 6), (8, 5), (30, 7)], 3, usize::MAX);
     }
 
     #[test]
@@ -1698,7 +1745,7 @@ mod fmha_tests {
             let b = 2;
             let (docs, chunks) = random_chunked_case(b, t, seed);
             let n = docs.len();
-            let mask = chunked_mask(b, t, &docs, &chunks);
+            let mask = chunked_mask(b, t, &docs, &chunks, 0);
             // the band over every block, and over the room its chunks need (and one more)
             let needed = Documents::band_blocks(&docs, &chunks, 16);
             for (band, room) in [(0, 0), (16, 0), (16, needed + 1)] {
@@ -1755,6 +1802,208 @@ mod fmha_tests {
             err < 1e-5,
             "unsplit chunked layout differs from bucketed {err}"
         );
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_matches_dense_mask() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(19);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        for window in [2, 6, 16] {
+            let mask = chunked_mask(b, t, &docs, &chunks, window);
+            for band in [0, 8] {
+                let layout = Documents::windowed(
+                    b,
+                    t,
+                    &docs,
+                    &chunks,
+                    window,
+                    band,
+                    0,
+                    &[(16, 6), (64, 4)],
+                    &[(16, 6), (64, 4)],
+                    &[(8, 16), (64, 8)],
+                );
+                let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+                for (name, err) in ["out", "dq", "dk", "dv"]
+                    .iter()
+                    .zip(relative_errors(&dense, &windowed))
+                {
+                    assert!(err < 1e-4, "window {window}, band {band}: {name} mismatch {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_bf16_random_layouts() {
+        let _ = crate::runtime::default_engine();
+        for (seed, t) in [(3u64, 128usize), (5, 256), (7, 1024)] {
+            crate::rng::manual_seed(seed);
+            let b = 2;
+            let (docs, chunks) = random_chunked_case(b, t, seed);
+            let n = docs.len();
+            for window in [4, 32, 256] {
+                let mask = chunked_mask(b, t, &docs, &chunks, window);
+                for band in [0, 16] {
+                    let layout = Documents::windowed(
+                        b,
+                        t,
+                        &docs,
+                        &chunks,
+                        window,
+                        band,
+                        0,
+                        &[(16, n), (t, n)],
+                        &[(16, n), (t, n)],
+                        &[(8, b * t / 2), (64, b * t / 8), (t, n)],
+                    );
+                    let (dense, windowed) =
+                        chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
+                    let errors = relative_errors(&dense, &windowed);
+                    eprintln!(
+                        "windowed bf16 on {:?}, seed {seed}, t {t}, window {window}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                        crate::runtime::backend_name()
+                    );
+                    for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
+                        assert!(
+                            err < 3e-2,
+                            "seed {seed}, window {window}, band {band}: windowed bf16 {name} mismatch {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_matches_dense_mask() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(29);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        for window in [2, 6, 16] {
+            let mask = output_window_mask(b, t, &docs, &chunks, window);
+            for band in [0, 8] {
+                let layout = Documents::chunked_in_room(
+                    b,
+                    t,
+                    &docs,
+                    &chunks,
+                    band,
+                    0,
+                    &[(16, 6), (64, 4)],
+                    &[(16, 6), (64, 4)],
+                    &[(8, 16), (64, 8)],
+                )
+                .with_output_window(window);
+                let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+                for (name, err) in ["out", "dq", "dk", "dv"]
+                    .iter()
+                    .zip(relative_errors(&dense, &windowed))
+                {
+                    assert!(err < 1e-4, "output window {window}, band {band}: {name} mismatch {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_bf16_random_layouts() {
+        let _ = crate::runtime::default_engine();
+        for (seed, t) in [(11u64, 128usize), (13, 256), (17, 1024)] {
+            crate::rng::manual_seed(seed);
+            let b = 2;
+            let (docs, chunks) = random_chunked_case(b, t, seed);
+            let n = docs.len();
+            for window in [4, 32, 256] {
+                let mask = output_window_mask(b, t, &docs, &chunks, window);
+                for band in [0, 16] {
+                    let layout = Documents::chunked_in_room(
+                        b,
+                        t,
+                        &docs,
+                        &chunks,
+                        band,
+                        0,
+                        &[(16, n), (t, n)],
+                        &[(16, n), (t, n)],
+                        &[(8, b * t / 2), (64, b * t / 8), (t, n)],
+                    )
+                    .with_output_window(window);
+                    let (dense, windowed) =
+                        chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
+                    let errors = relative_errors(&dense, &windowed);
+                    eprintln!(
+                        "output window bf16 on {:?}, seed {seed}, t {t}, window {window}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                        crate::runtime::backend_name()
+                    );
+                    for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
+                        assert!(
+                            err < 3e-2,
+                            "seed {seed}, window {window}, band {band}: output window bf16 {name} mismatch {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_wide_is_chunked() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(31);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
+        let layout = Documents::chunked_in_room(
+            b,
+            t,
+            &docs,
+            &chunks,
+            8,
+            0,
+            &[(16, 6), (64, 4)],
+            &[(16, 6), (64, 4)],
+            &[(8, 16), (64, 8)],
+        )
+        .with_output_window(256);
+        let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+        for (name, err) in ["out", "dq", "dk", "dv"]
+            .iter()
+            .zip(relative_errors(&dense, &windowed))
+        {
+            assert!(err < 1e-4, "wide output window: {name} mismatch {err}");
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_wide_window_is_chunked() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(23);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
+        let layout = Documents::windowed(
+            b,
+            t,
+            &docs,
+            &chunks,
+            256,
+            8,
+            0,
+            &[(16, 6), (64, 4)],
+            &[(16, 6), (64, 4)],
+            &[(8, 16), (64, 8)],
+        );
+        let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+        for (name, err) in ["out", "dq", "dk", "dv"]
+            .iter()
+            .zip(relative_errors(&dense, &windowed))
+        {
+            assert!(err < 1e-4, "wide window: {name} mismatch {err}");
+        }
     }
 
     #[test]
@@ -2292,6 +2541,73 @@ impl Documents {
         document_buckets: &[(usize, usize)],
         chunk_buckets: &[(usize, usize)],
     ) -> Self {
+        Self::chunked_window(
+            batch,
+            seq_len,
+            documents,
+            chunks,
+            band,
+            band_room,
+            prefix_buckets,
+            document_buckets,
+            chunk_buckets,
+            0,
+        )
+    }
+
+    pub fn with_output_window(&self, window: usize) -> Self {
+        assert!(window >= 2, "an output window of {window} tokens: want at least 2");
+        let mut out = self.clone();
+        let chunks = out
+            .chunks
+            .as_mut()
+            .expect("an output window needs a chunked layout");
+        assert_eq!(chunks.window, 0, "an output window on a windowed layout");
+        chunks.reach = window;
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn windowed<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        window: usize,
+        band: usize,
+        band_room: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+    ) -> Self {
+        assert!(window >= 2, "a sliding window of {window} tokens: want at least 2");
+        Self::chunked_window(
+            batch,
+            seq_len,
+            documents,
+            chunks,
+            band,
+            band_room,
+            prefix_buckets,
+            document_buckets,
+            chunk_buckets,
+            window,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chunked_window<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        band: usize,
+        band_room: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+        window: usize,
+    ) -> Self {
         assert_eq!(
             chunks.len(),
             documents.len(),
@@ -2307,19 +2623,25 @@ impl Documents {
         let mut reversed: Vec<usize> = (0..total).collect();
         let (mut prefixes, mut causal, mut later) = (Vec::new(), Vec::new(), Vec::new());
         let mut banded = Vec::new();
+        let radius = if window > 0 { window / 2 } else { usize::MAX };
         for (i, (&(start, p, len), lens)) in documents.iter().zip(chunks).enumerate() {
             let lens = lens.as_ref();
             assert!(
                 p <= len,
                 "prefix of {p} tokens is longer than its {len}-token document"
             );
+            let one = [p];
+            let lens: &[usize] = if window > 0 && lens.len() <= 1 && p > 0 { &one } else { lens };
             assert!(start + len <= total, "document overruns the batch");
             for (j, pos) in positions[start..start + len].iter_mut().enumerate() {
                 *pos = j as i32;
             }
             document[start..start + len].fill(i as i32);
             mask[start..start + p].fill(1);
-            let split = lens.len() > 1;
+            let split = lens.len() > 1 || (window > 0 && p > 0);
+            if window > 0 && p > 0 {
+                prefixes.push(Span::same_start(start, p, p));
+            }
             if split {
                 assert!(
                     lens.iter().all(|&l| l > 0) && lens.iter().sum::<usize>() == p,
@@ -2356,7 +2678,7 @@ impl Documents {
                     whole[start..start + p].fill(true);
                 }
             }
-            if p < len || split {
+            if p < len || (split && window == 0) {
                 causal.push(Span::same_start(start, len, len));
             }
         }
@@ -2391,11 +2713,13 @@ impl Documents {
                 chunk: Tensor::from_i32(&chunk, &[batch, seq_len]),
                 later: layouts(&later_b),
                 band: (band > 0).then(|| {
-                    BandChunks::in_room(total, band.next_power_of_two(), &banded, band_room)
+                    BandChunks::in_room(total, band.next_power_of_two(), &banded, band_room, radius)
                 }),
                 prefix_maps: maps(&prefix_b, None),
                 causal_maps: maps(&causal_b, None),
                 later_maps: maps(&later_b, Some(reversed.as_slice())),
+                window,
+                reach: 0,
             }),
         }
     }
@@ -2458,6 +2782,8 @@ pub(crate) struct PrefixChunks {
     pub(crate) prefix_maps: Vec<RaggedMaps>,
     pub(crate) causal_maps: Vec<RaggedMaps>,
     pub(crate) later_maps: Vec<RaggedMaps>,
+    pub(crate) window: usize,
+    pub(crate) reach: usize,
 }
 
 /// Where a layout's queries and keys sit, for merging several cuDNN calls by their softmax
@@ -2556,12 +2882,18 @@ impl BandChunks {
     /// `total` tokens, over every block.
     #[cfg(test)]
     fn new(total: usize, block: usize, chunks: &[(usize, usize)]) -> Self {
-        Self::in_room(total, block, chunks, 0)
+        Self::in_room(total, block, chunks, 0, usize::MAX)
     }
 
     /// The band of `chunks` over `room` slots of a block each (`0`: over every block of the
     /// batch). Panics if the chunks' blocks do not fit.
-    fn in_room(total: usize, block: usize, chunks: &[(usize, usize)], room: usize) -> Self {
+    fn in_room(
+        total: usize,
+        block: usize,
+        chunks: &[(usize, usize)],
+        room: usize,
+        radius: usize,
+    ) -> Self {
         let n = total.div_ceil(block);
         let used = band_blocks(block, chunks);
         let (m, slot) = if room == 0 {
@@ -2583,7 +2915,7 @@ impl BandChunks {
             for i in at..at + len {
                 let (blk, row) = (i / block, i % block);
                 let s = slot[blk] as usize;
-                for j in i + 1..at + len {
+                for j in i + 1..(at + len).min(i.saturating_add(radius).saturating_add(1)) {
                     allowed[(s * block + row) * 2 * block + j - blk * block] = true;
                 }
             }
@@ -2937,6 +3269,7 @@ struct ChunkedCall {
 }
 
 impl ChunkedCall {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         segments: &PackedSegments,
         maps: &RaggedMaps,
@@ -2944,17 +3277,27 @@ impl ChunkedCall {
         shape: [usize; 6],
         dt: Dtype,
         scale: f64,
+        window: usize,
+        reach: usize,
     ) -> Self {
         let [b, t, h_q, h_kv, d, d_v] = shape;
         let rows = segments.rows();
         let row_len = b * t / rows;
+        let (causal, band) = match (window, part) {
+            (0, Part::Causal) => (true, reach),
+            (0, _) => (part != Part::Whole, 0),
+            (w, Part::Causal) => (true, w),
+            (w, Part::Whole) => (true, w / 2 + 1),
+            (w, Part::Later) => (true, w / 2),
+        };
         Self {
             call: CudnnRagged::new(
                 segments,
                 [rows, row_len, h_q, h_kv, d, d_v],
                 dt,
-                part != Part::Whole,
+                causal,
                 scale,
+                band,
             ),
             maps: maps.clone(),
             part,
@@ -3068,7 +3411,16 @@ fn chunked_documents_attention(
         (&chunks.later, &chunks.later_maps, Part::Later),
     ] {
         for (segs, m) in layouts.iter().zip(maps) {
-            calls.push(ChunkedCall::new(segs, m, part, shape, dt, scale_val));
+            calls.push(ChunkedCall::new(
+                segs,
+                m,
+                part,
+                shape,
+                dt,
+                scale_val,
+                chunks.window,
+                chunks.reach,
+            ));
         }
     }
     let total = b * t;
@@ -3081,6 +3433,8 @@ fn chunked_documents_attention(
     let streamed = chunks.streamed.reshape(&[total, 1]);
     let whole = chunks.whole.reshape(&[total, 1]);
     let whole4 = chunks.whole.reshape(&[b, t, 1, 1]);
+    let windowed = chunks.window > 0;
+    let streamed4 = chunks.streamed.reshape(&[b, t, 1, 1]);
     let calls_b = calls.clone();
     let band = chunks.band.clone();
     let band_b = band.clone();
@@ -3123,16 +3477,17 @@ fn chunked_documents_attention(
             }
             // Split prefixes: the causal row (finite: it holds the query's own key) merged with
             // the later keys of the chunk.
+            let (o_own, lse_own) = if windowed { (&o_w, &lse_w) } else { (&o_c, &lse_c) };
             let top = Tensor::where_select(
                 &streamed,
-                &lse_c.maximum(&lse_l),
+                &lse_own.maximum(&lse_l),
                 &Tensor::zeros(&[total, h_q]),
             );
-            let w_c = (&lse_c - &top).exp();
+            let w_c = (lse_own - &top).exp();
             let w_l = (&lse_l - &top).exp();
             let sum = &w_c + &w_l;
             let lse_s = &top + &sum.log();
-            let o_s = (&o_c * &w_c.unsqueeze(2) + &o_l * &w_l.unsqueeze(2)) / sum.unsqueeze(2);
+            let o_s = (o_own * &w_c.unsqueeze(2) + &o_l * &w_l.unsqueeze(2)) / sum.unsqueeze(2);
             let o = Tensor::where_select(
                 &streamed.unsqueeze(2),
                 &o_s,
@@ -3144,19 +3499,22 @@ fn chunked_documents_attention(
                 &Tensor::where_select(&whole, &lse_w, &lse_c),
             );
             let o = o.reshape(&[b, t, h_q, d_v]).cast(dt);
-            (o.clone(), (qi, ki, vi, o, lse))
+            let lse_doc = windowed.then(|| Tensor::where_select(&streamed, &lse_c, &lse));
+            (o.clone(), (qi, ki, vi, o, lse, lse_doc))
         },
-        move |(qi, ki, vi, o, lse), dout| {
+        move |(qi, ki, vi, o, lse, lse_doc), dout| {
             let dout = dout.cast(dt);
             let zero = Tensor::zeros_like(&dout);
-            let d_causal = Tensor::where_select(&whole4, &zero, &dout);
-            let d_whole = Tensor::where_select(&whole4, &dout, &zero);
+            let own4 = if windowed { &streamed4 } else { &whole4 };
+            let d_causal = Tensor::where_select(own4, &zero, &dout);
+            let d_whole = Tensor::where_select(own4, &dout, &zero);
+            let lse_causal = lse_doc.as_ref().unwrap_or(&lse);
             let rev = |x: &Tensor| reverse_b(x);
             let (qr, kr, vr, or, dr) = (rev(&qi), rev(&ki), rev(&vi), rev(&o), rev(&dout));
             let mut grads = [None, None];
             for c in &calls_b {
                 let g = match c.part {
-                    Part::Causal => c.backward(&qi, &ki, &vi, &o, &lse, &d_causal),
+                    Part::Causal => c.backward(&qi, &ki, &vi, &o, lse_causal, &d_causal),
                     Part::Whole => c.backward(&qi, &ki, &vi, &o, &lse, &d_whole),
                     Part::Later => c.backward(&qr, &kr, &vr, &or, &lse, &dr),
                 };
@@ -3212,10 +3570,21 @@ fn chunked_dense_attention(
     let same = at_q(doc)
         .eq_tensor(&at_k(doc))
         .logical_and(&at_q(&doc.ge_scalar(0.0)));
-    let in_prefix = at_q(pre)
+    let mut in_prefix = at_q(pre)
         .logical_and(&at_k(pre))
         .logical_and(&at_k(&chunks.chunk).le(&at_q(&chunks.chunk)));
-    let after_prefix = at_q(&pre.logical_not()).logical_and(&kp.le(&qp));
+    let mut after_prefix = at_q(&pre.logical_not()).logical_and(&kp.le(&qp));
+    if chunks.window > 0 {
+        let near = (&qp - &kp).abs().le_scalar((chunks.window / 2) as f64);
+        in_prefix = in_prefix.logical_and(&near);
+        after_prefix = after_prefix.logical_and(&(&qp - &kp).lt_scalar(chunks.window as f64));
+    }
+    if chunks.reach > 0 {
+        let near = (&qp - &kp).lt_scalar(chunks.reach as f64);
+        let open = at_q(&chunks.whole).logical_or(&kp.gt(&qp)).logical_or(&near);
+        in_prefix = in_prefix.logical_and(&open);
+        after_prefix = after_prefix.logical_and(&near);
+    }
     let allowed = same.logical_and(&in_prefix.logical_or(&after_prefix));
     let out = flash_attention_masked(
         &q.permute(&[0, 2, 1, 3]),
@@ -3241,6 +3610,7 @@ fn packed_backend_config(
     causal: bool,
     max_seg: usize,
     bwd: bool,
+    window: usize,
 ) -> String {
     let mask = if causal { "PADDING_CAUSAL" } else { "PADDING" };
     let dims = if bwd {
@@ -3249,7 +3619,7 @@ fn packed_backend_config(
         "\"bmm1_dot_dimension_numbers\": {\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}, \"bmm2_dot_dimension_numbers\": {\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}"
     };
     format!(
-        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"BF16\", \"dimensions\": [\"{b}\", \"{n}\", \"{t}\", \"{s}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask}\", {dims}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": {max_seg}, \"is_paged_attention\": false}}}}"
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"BF16\", \"dimensions\": [\"{b}\", \"{n}\", \"{t}\", \"{s}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask}\", {dims}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": {window}, \"max_seg_per_batch\": {max_seg}, \"is_paged_attention\": false}}}}"
     )
 }
 
@@ -3341,7 +3711,7 @@ pub(crate) fn flash_attention_packed(
         return out.reshape(&[b, t, h_q, d_v]);
     }
     let kv_cov = segments.covered(b, s, false);
-    let call = CudnnRagged::new(segments, [b, t, h_q, h_kv, d, d_v], dt, causal, scale_val);
+    let call = CudnnRagged::new(segments, [b, t, h_q, h_kv, d, d_v], dt, causal, scale_val, 0);
     let call_b = call.clone();
     let (q_cov_b, kv_cov_b) = (q_cov.clone(), kv_cov.clone());
 
@@ -3398,6 +3768,7 @@ impl CudnnRagged {
         dt: Dtype,
         causal: bool,
         scale: f64,
+        window: usize,
     ) -> Self {
         let [b, t, h_q, h_kv, d, _] = shape;
         let m = segments.max_segments();
@@ -3410,8 +3781,8 @@ impl CudnnRagged {
             kv_off: elem(&segments.kv_offsets, h_kv * d),
             q_len: segments.q_seqlen.clone(),
             kv_len: segments.kv_seqlen.clone(),
-            fwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, false),
-            bwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, true),
+            fwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, false, window),
+            bwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, true, window),
         }
     }
 
