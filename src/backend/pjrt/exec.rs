@@ -117,6 +117,26 @@ pub struct PendingEvent {
     ptr: *mut PJRT_Event,
 }
 
+pub struct HostBytes {
+    done: PendingEvent,
+    ty: BufferType,
+    dims: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+impl HostBytes {
+    pub fn wait(self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
+        let Self {
+            done,
+            ty,
+            dims,
+            bytes,
+        } = self;
+        done.wait()?;
+        Ok((ty, dims, bytes))
+    }
+}
+
 impl PendingEvent {
     /// Takes ownership of `ptr` (null: an event that is already ready).
     pub(super) fn from_raw(api: Api, ptr: *mut PJRT_Event) -> Self {
@@ -700,8 +720,25 @@ impl Buffer {
     }
 
     pub fn to_host_into(&self, dst: &mut [u8]) -> Result<()> {
+        self.to_host_started(dst)?.wait()
+    }
+
+    pub fn to_host_later(&self) -> Result<HostBytes> {
+        let ty = self.element_type()?;
+        let dims = self.dims()?;
+        let mut bytes = vec![0u8; self.host_byte_size()?];
+        let done = self.to_host_started(&mut bytes)?;
+        Ok(HostBytes {
+            done,
+            ty,
+            dims,
+            bytes,
+        })
+    }
+
+    fn to_host_started(&self, dst: &mut [u8]) -> Result<PendingEvent> {
         // SAFETY: `self.ptr` is a live `PJRT_Buffer`, `dst` is writable for `dst.len()` bytes,
-        // and `await_event` completes before returning so PJRT finishes writing before `dst` moves.
+        // and both callers keep `dst` in place until the returned event has been awaited.
         unsafe {
             let f = self
                 .client
@@ -719,8 +756,7 @@ impl Buffer {
                 event: ptr::null_mut(),
             };
             self.client.api().check_err(f(&mut args))?;
-            self.client.api().await_event(args.event)?;
-            Ok(())
+            Ok(PendingEvent::from_raw(self.client.api(), args.event))
         }
     }
 

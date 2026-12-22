@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::rc::Rc;
 
-use crate::backend::pjrt::Buffer;
+use crate::backend::pjrt::{Buffer, HostBytes};
 use crate::error::{Error, Result};
 use crate::ir::graph::{BVal, Dtype, OpKind, Val, per_shape};
 use crate::ir::trace::{
@@ -31,6 +31,22 @@ pub(crate) struct ConcreteTensor {
     pub buffer: Rc<Buffer>,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+}
+
+pub struct HostRead {
+    bytes: HostBytes,
+    source: ConcreteTensor,
+}
+
+impl HostRead {
+    pub fn wait(self) -> Result<HostTensor> {
+        let Self { bytes, source } = self;
+        let (ty, shape, raw) = bytes
+            .wait()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        drop(source);
+        Engine::host_from_raw(ty, shape, raw)
+    }
 }
 
 #[derive(Clone)]
@@ -801,6 +817,15 @@ impl Tensor {
     pub fn to_host(&self) -> Result<HostTensor> {
         let c = self.materialize()?;
         c.engine.download(&c.buffer)
+    }
+
+    pub fn to_host_later(&self) -> Result<HostRead> {
+        let source = self.materialize()?;
+        let bytes = source
+            .buffer
+            .to_host_later()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        Ok(HostRead { bytes, source })
     }
 
     /// Materializes and downloads the raw little-endian bytes of this tensor.

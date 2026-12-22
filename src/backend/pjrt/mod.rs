@@ -5,7 +5,7 @@ mod client;
 mod exec;
 
 pub use client::{Api, Client};
-pub use exec::{Buffer, LoadedExecutable, PendingEvent};
+pub use exec::{Buffer, HostBytes, LoadedExecutable, PendingEvent};
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::Write;

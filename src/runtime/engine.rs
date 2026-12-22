@@ -1013,6 +1013,15 @@ impl Engine {
         buffer
             .to_host_into(&mut raw)
             .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        Self::host_from_raw(ty, shape, raw)
+    }
+
+    pub(crate) fn host_from_raw(
+        ty: BufferType,
+        shape: Vec<usize>,
+        raw: Vec<u8>,
+    ) -> Result<HostTensor> {
+        let count: usize = shape.iter().product();
         match ty {
             BufferType::F32 => {
                 let vals: Vec<f32> = raw

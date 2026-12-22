@@ -348,6 +348,25 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
 }
 
 #[test]
+fn host_read_started_early_returns_the_same_values() -> Result<()> {
+    init_cpu();
+    let step_fn = jit(|x: Tensor| (&x * 2.0 + 1.0, x.sum()));
+    let (a, s) = step_fn.call(Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]))?;
+    let (a_later, s_later) = (a.to_host_later()?, s.to_host_later()?);
+    let (b, _) = step_fn.call(a.clone())?;
+    assert_eq!(b.to_vec_f32()?, vec![7.0, 11.0, 15.0]);
+    assert_eq!(a_later.wait()?.to_vec_f32(), vec![3.0, 5.0, 7.0]);
+    assert_eq!(s_later.wait()?.item_f32()?, 6.0);
+
+    let unread = b.to_host_later()?;
+    drop(unread);
+    let halves = (&b * 0.5).to_dtype(Dtype::BF16);
+    assert_eq!(halves.to_host_later()?.wait()?.to_vec_f32(), halves.to_vec_f32()?);
+    assert_eq!(b.argmax().to_host_later()?.wait()?.as_i32()?, &[2]);
+    Ok(())
+}
+
+#[test]
 fn everyday_tensor_helpers() -> Result<()> {
     init_cpu();
 

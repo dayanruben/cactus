@@ -76,7 +76,7 @@ pub use runtime::{
     memory_stats_on, num_devices, num_global_devices, num_processes, on_device, process_index,
     recycled_bf16, set_deterministic, set_engine, upload_device, use_backend,
 };
-pub use tensor::{Tensor, einsum, einsum_in};
+pub use tensor::{HostRead, Tensor, einsum, einsum_in};
 pub use transform::{
     CallCompletion, EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding,
     PartitionSpec, PendingCall, PmapFn, ShardMapFn, Sharded, TensorSpec, all_gather,
@@ -133,7 +133,7 @@ pub mod prelude {
         memory_stats, memory_stats_on, num_devices, num_global_devices, num_processes, on_device,
         process_index, set_deterministic, upload_device, use_backend,
     };
-    pub use crate::tensor::{Tensor, einsum, einsum_in};
+    pub use crate::tensor::{HostRead, Tensor, einsum, einsum_in};
     pub use crate::transform::{
         CallCompletion, EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh,
         NamedSharding, PartitionSpec, PendingCall, PmapFn, ShardMapFn, Sharded, TensorSpec,

@@ -34,6 +34,15 @@ done.wait()?;
 println!("loss {}", loss.item_f32()?);
 ```
 
+Transfers run in order with the work queued on their device, so a read asked for after step `n + 1` is queued returns only when that step has finished, and the host cannot prepare step `n + 2` in the meantime. `Tensor::to_host_later` starts the read at once and returns a `HostRead` to collect later, which puts the copy right behind its own step:
+
+```rust
+let ((params, opt, loss), _done) = step.call_async((params, opt, batch))?.outputs()?;
+let loss = loss.to_host_later()?;
+let ((params, opt, next_loss), _done) = step.call_async((params, opt, next_batch))?.outputs()?;
+println!("loss {}", loss.wait()?.item_f32()?);
+```
+
 For one-off computations, `eval` compiles and runs a closure right away. To inspect output shapes and dtypes without allocating buffers or compiling XLA executables, call `eval_shape`. To pre-compile and cache an executable ahead of time without allocating device memory, pass `Tensor::spec(&shape, dtype)` placeholders to `JitFn::compile_for`.
 
 ```rust
