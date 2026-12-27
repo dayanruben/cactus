@@ -94,9 +94,89 @@ fn moe_dot(spec: &str, a: &Tensor, w: &Tensor, native_fp8_dot: bool) -> Tensor {
         } else {
             einsum(spec, &[a, &w.to_bf16()])
         }
+    } else if a.dtype() == Dtype::BF16 && w.dtype() == Dtype::F32 {
+        einsum_in(spec, &[a, &w.to_bf16()], Dtype::BF16)
+    } else if a.dtype() == Dtype::BF16 && w.dtype() == Dtype::BF16 {
+        einsum_in(spec, &[a, w], Dtype::BF16)
     } else {
         einsum(spec, &[a, w])
     }
+}
+
+fn gelu_tanh_and_slope(z: &Tensor) -> (Tensor, Tensor) {
+    let k = (2.0_f64 / std::f64::consts::PI).sqrt();
+    let z2 = z * z;
+    let t = (z * (&z2 * 0.044715 + 1.0) * k).tanh();
+    let gelu = z * (&t + 1.0) * 0.5;
+    let slope = (&t + 1.0) * 0.5 + z * (1.0 - &t * &t) * ((z2 * (3.0 * 0.044715) + 1.0) * k) * 0.5;
+    (gelu, slope)
+}
+
+/// Fused tanh-approximate GeGLU over `[E, C, 2*I]` with optional detached weight scale `[E, 1, 1]`
+/// (or `[1, 1, 1]`) and optional per-expert gate bias `[E, I]`. Matches `nn::geglu` numerically
+/// and recomputes GELU activations in backward with an optimization barrier to save VRAM.
+fn fused_geglu_gu(
+    gu: &Tensor,
+    w_scale: Option<&Tensor>,
+    gate_bias: Option<&Tensor>,
+) -> Tensor {
+    let shape = gu.shape();
+    let h = shape[2] / 2;
+    let dt = gu.dtype();
+    let has_bias = gate_bias.is_some();
+    let bias = gate_bias
+        .cloned()
+        .unwrap_or_else(|| Tensor::zeros(&[shape[0], h]));
+    let bias_dt = bias.dtype();
+    let sw_fwd = w_scale.map(|s| s.to_f32().detach());
+    let sw_bwd = sw_fwd.clone();
+    custom_vjp(
+        &(gu.clone(), bias),
+        move |(gu_in, b)| {
+            let gu_f = match &sw_fwd {
+                Some(sw) => gu_in.to_f32() * sw,
+                None => gu_in.to_f32(),
+            };
+            let z = gu_f.slice_axis(2, 0, h);
+            let z = if has_bias {
+                z + b.unsqueeze(1).to_f32()
+            } else {
+                z
+            };
+            let up = gu_f.slice_axis(2, h, 2 * h);
+            let (gelu, _) = gelu_tanh_and_slope(&z);
+            ((gelu * up).to_dtype(dt), (gu_in, b))
+        },
+        move |(gu_saved, b), g| {
+            let gu_saved = gu_saved.optimization_barrier_after(&g);
+            let gu_f = match &sw_bwd {
+                Some(sw) => gu_saved.to_f32() * sw,
+                None => gu_saved.to_f32(),
+            };
+            let z = gu_f.slice_axis(2, 0, h);
+            let z = if has_bias {
+                z + b.unsqueeze(1).to_f32()
+            } else {
+                z
+            };
+            let up = gu_f.slice_axis(2, h, 2 * h);
+            let (gelu, slope) = gelu_tanh_and_slope(&z);
+            let gf = g.to_f32();
+            let dz = &gf * &up * slope;
+            let dup = gf * gelu;
+            let dbias = if has_bias {
+                dz.sum_axis(1).to_dtype(bias_dt)
+            } else {
+                Tensor::zeros_like(&b)
+            };
+            let (dgu_z, dgu_u) = match &sw_bwd {
+                Some(sw) => (&dz * sw, &dup * sw),
+                None => (dz, dup),
+            };
+            let dgu = Tensor::concat(&[&dgu_z.to_dtype(dt), &dgu_u.to_dtype(dt)], 2);
+            (dgu, dbias)
+        },
+    )
 }
 
 fn shape_gate_up(gate: Tensor, up: Tensor, cfg: MoeDispatchConfig) -> (Tensor, Tensor) {
@@ -439,6 +519,7 @@ pub fn moe_swiglu_dispatch_all_to_all(
             &x,
             &top_idx,
             &top_weights,
+            None,
             s_local,
             h,
             k,
@@ -447,6 +528,7 @@ pub fn moe_swiglu_dispatch_all_to_all(
             ep_size,
             ep_axis,
             w_gate.dtype(),
+            w_gate.dtype().is_fp8_or_fp4() && cfg.native_fp8_dot,
             cfg,
             |recv_x| {
                 let (gate, up) = if w_gate.shape() == w_up.shape() && w_gate.dtype() == w_up.dtype()
@@ -541,6 +623,7 @@ pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
             &x_flat,
             &idx_flat,
             &wt_flat,
+            None,
             s_local,
             h,
             k,
@@ -549,6 +632,7 @@ pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
             ep_size,
             ep_axis,
             w_gate_up_tn.dtype(),
+            w_gate_up_tn.dtype().is_fp8_or_fp4() && cfg.native_fp8_dot,
             cfg,
             |recv_x| {
                 let run_mlp = |rx: &Tensor, wgu: &Tensor, wd: &Tensor| {
@@ -579,11 +663,218 @@ pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
     }
 }
 
+/// Evaluates fused GeGLU MoE experts (`w_gate_up` `[E_local, H, 2*I]`, `w_down` `[E_local, I, H]`,
+/// optional per-expert `gate_bias` `[E_local, I]`) via `argsort` + gather-only dispatch and
+/// recomputed GeGLU backward (works for both single-device DDP `ep_size = 1` and EP `ep_size > 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_geglu_dispatch(
+    x: &Tensor,
+    top_idx: &Tensor,
+    top_weights: &Tensor,
+    w_gate_up: &Tensor,
+    w_down: &Tensor,
+    gate_bias: Option<&Tensor>,
+    n_experts_total: usize,
+    ep_size: usize,
+    ep_axis: Option<&str>,
+    cfg: MoeDispatchConfig,
+) -> Tensor {
+    moe_geglu_dispatch_scaled(
+        x,
+        top_idx,
+        top_weights,
+        w_gate_up,
+        w_down,
+        gate_bias,
+        None,
+        None,
+        None,
+        n_experts_total,
+        ep_size,
+        ep_axis,
+        cfg,
+    )
+}
+
+/// Like [`moe_geglu_dispatch`], with optional per-token validity mask `valid` (`[...]` where
+/// `> 0` is valid so padding tokens never consume expert capacity slots) and optional detached
+/// per-layer or per-expert weight scales `w_gate_up_scale` / `w_down_scale` (`[E_local, 1, 1]` or
+/// `[1, 1, 1]`) for pre-quantized FP8 expert weights.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_geglu_dispatch_scaled(
+    x: &Tensor,
+    top_idx: &Tensor,
+    top_weights: &Tensor,
+    w_gate_up: &Tensor,
+    w_down: &Tensor,
+    gate_bias: Option<&Tensor>,
+    valid: Option<&Tensor>,
+    w_gate_up_scale: Option<&Tensor>,
+    w_down_scale: Option<&Tensor>,
+    n_experts_total: usize,
+    ep_size: usize,
+    ep_axis: Option<&str>,
+    cfg: MoeDispatchConfig,
+) -> Tensor {
+    let x_shape = x.shape();
+    let idx_shape = top_idx.shape();
+    let w_shape = w_gate_up.shape();
+    if x_shape.len() < 2 || idx_shape.len() < 2 || w_shape.len() != 3 || w_shape[2] % 2 != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "moe_geglu_dispatch_scaled expects x [..., H], top_idx [..., K], w_gate_up [E_local, H, 2*I]; got x={x_shape:?}, top_idx={idx_shape:?}, w={w_shape:?}"
+        )));
+    }
+    let h = *x_shape.last().unwrap();
+    let k = *idx_shape.last().unwrap();
+    let s_local: usize = x_shape[..x_shape.len() - 1].iter().product();
+    let idx_tokens: usize = idx_shape[..idx_shape.len() - 1].iter().product();
+    if s_local != idx_tokens {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "moe_geglu_dispatch_scaled token count mismatch between x ({s_local}) and top_idx ({idx_tokens})"
+        )));
+    }
+    let (e_local, w_h, two_inter) = (w_shape[0], w_shape[1], w_shape[2]);
+    let inter = two_inter / 2;
+    if w_h != h {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "moe_geglu_dispatch_scaled hidden_dim mismatch: x has {h}, w_gate_up has {w_h}"
+        )));
+    }
+    let x_flat = if x_shape.len() == 2 {
+        x.clone()
+    } else {
+        x.reshape(&[s_local, h])
+    };
+    let idx_flat = if idx_shape.len() == 2 {
+        top_idx.clone()
+    } else {
+        top_idx.reshape(&[s_local, k])
+    };
+    let wt_flat = if top_weights.ndim() == 2 {
+        top_weights.clone()
+    } else {
+        top_weights.reshape(&[s_local, k])
+    };
+    let valid_flat = valid.map(|v| v.reshape(&[s_local]));
+
+    let out_2d = if ep_size <= 1 && s_local <= 4 {
+        let flat_idx = idx_flat.reshape(&[s_local * k]);
+        let wgu_sel = w_gate_up
+            .take(&flat_idx)
+            .reshape(&[s_local, k, h, two_inter]);
+        let wd_sel = w_down.take(&flat_idx).reshape(&[s_local, k, inter, h]);
+        let gu = moe_dot("sh,skhi->ski", &x_flat, &wgu_sel, cfg.native_fp8_dot);
+        let gu_f = match w_gate_up_scale {
+            Some(sw) => {
+                let sw_sel = if sw.shape()[0] == 1 {
+                    sw.to_f32().reshape(&[1, 1, 1])
+                } else {
+                    sw.to_f32()
+                        .reshape(&[e_local])
+                        .take(&flat_idx)
+                        .reshape(&[s_local, k, 1])
+                };
+                gu.to_f32() * sw_sel.detach()
+            }
+            None => gu.to_f32(),
+        };
+        let z = match gate_bias {
+            Some(b) => {
+                let b_sel = b.take(&flat_idx).reshape(&[s_local, k, inter]).to_f32();
+                gu_f.slice_axis(2, 0, inter) + b_sel
+            }
+            None => gu_f.slice_axis(2, 0, inter),
+        };
+        let up = gu_f.slice_axis(2, inter, two_inter);
+        let (gelu, _) = gelu_tanh_and_slope(&z);
+        let mut wt = wt_flat.to_f32();
+        if let Some(vf) = &valid_flat {
+            wt = wt * vf.to_f32().gt_scalar(0.0).where_scalars(1.0, 0.0).unsqueeze(1);
+        }
+        let act = (gelu * up * wt.unsqueeze(2)).to_dtype(gu.dtype());
+        let y_k = moe_dot("ski,skih->skh", &act, &wd_sel, cfg.native_fp8_dot);
+        let y_k = match w_down_scale {
+            Some(sw) => {
+                let sw_sel = if sw.shape()[0] == 1 {
+                    sw.to_f32().reshape(&[1, 1, 1])
+                } else {
+                    sw.to_f32()
+                        .reshape(&[e_local])
+                        .take(&flat_idx)
+                        .reshape(&[s_local, k, 1])
+                };
+                (y_k.to_f32() * sw_sel.detach()).to_dtype(y_k.dtype())
+            }
+            None => y_k,
+        };
+        y_k.sum_axis(1)
+    } else {
+        // Keep recv_x in bf16 on single-device/DDP so moe_dot applies per-tensor pow2_scale via stored_fp8_dot.
+        let pre_q = ep_size > 1 && w_gate_up.dtype().is_fp8_or_fp4() && cfg.native_fp8_dot;
+        let sw_gu = w_gate_up_scale.map(|s| s.to_f32().detach());
+        let sw_dn = w_down_scale.map(|s| s.to_f32().detach());
+        moe_all_to_all_dispatch_core(
+            &x_flat,
+            &idx_flat,
+            &wt_flat,
+            valid_flat.as_ref(),
+            s_local,
+            h,
+            k,
+            e_local,
+            n_experts_total,
+            ep_size,
+            ep_axis,
+            w_gate_up.dtype(),
+            pre_q,
+            cfg,
+            |recv_x| {
+                let run_mlp = |rx: &Tensor, wgu: &Tensor, wd: &Tensor, gb: Option<&Tensor>| {
+                    let gu = moe_dot("ech,ehi->eci", rx, wgu, cfg.native_fp8_dot);
+                    let act = fused_geglu_gu(&gu, sw_gu.as_ref(), gb);
+                    let y = moe_dot("eci,eih->ech", &act, wd, cfg.native_fp8_dot);
+                    match &sw_dn {
+                        Some(sw) => (y.to_f32() * sw).to_dtype(y.dtype()),
+                        None => y,
+                    }
+                };
+                if cfg.remat_mlp {
+                    match gate_bias {
+                        Some(gb) => crate::transform::remat(
+                            |(rx, wgu, wd, b): (Tensor, Tensor, Tensor, Tensor)| {
+                                run_mlp(&rx, &wgu, &wd, Some(&b))
+                            },
+                            &(
+                                recv_x.clone(),
+                                w_gate_up.clone(),
+                                w_down.clone(),
+                                gb.clone(),
+                            ),
+                        ),
+                        None => crate::transform::remat(
+                            |(rx, wgu, wd): (Tensor, Tensor, Tensor)| run_mlp(&rx, &wgu, &wd, None),
+                            &(recv_x.clone(), w_gate_up.clone(), w_down.clone()),
+                        ),
+                    }
+                } else {
+                    run_mlp(recv_x, w_gate_up, w_down, gate_bias)
+                }
+            },
+        )
+    };
+    if x_shape.len() == 2 {
+        out_2d
+    } else {
+        out_2d.reshape(&x_shape)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn moe_all_to_all_dispatch_core(
     x: &Tensor,
     top_idx: &Tensor,
     top_weights: &Tensor,
+    valid: Option<&Tensor>,
     s_local: usize,
     h: usize,
     k: usize,
@@ -592,6 +883,7 @@ fn moe_all_to_all_dispatch_core(
     ep_size: usize,
     ep_axis: Option<&str>,
     w_dtype: Dtype,
+    pre_quantize_x: bool,
     cfg: MoeDispatchConfig,
     expert_mlp: impl FnOnce(&Tensor) -> Tensor,
 ) -> Tensor {
@@ -608,15 +900,42 @@ fn moe_all_to_all_dispatch_core(
         .broadcast_to(&[s_local, k])
         .reshape(&[n_assign]);
 
-    let perm = flat_e.argsort();
-    let e_sorted = flat_e.take(&perm);
+    let flat_w = top_weights.reshape(&[n_assign]).to_f32().detach().clamp(0.0, 1.0);
+    let inv_w = &flat_w * -0.5 + 0.5;
+    let (perm, e_sorted, valid_sorted) = match valid {
+        Some(v) => {
+            let v_bool = v
+                .reshape(&[s_local, 1])
+                .to_f32()
+                .broadcast_to(&[s_local, k])
+                .reshape(&[n_assign])
+                .gt_scalar(0.0);
+            let v_off = v_bool.where_scalars(0.0, 1.0);
+            // Order per expert: valid tokens by descending routing weight [2e, 2e+0.5], then invalid [2e+1, 2e+1.5].
+            let sort_key = flat_e.to_f32() * 2.0 + &v_off + &inv_w;
+            let p = sort_key.argsort();
+            let es = flat_e.take(&p);
+            let vs = v_bool.take(&p);
+            (p, es, Some(vs))
+        }
+        None => {
+            let sort_key = flat_e.to_f32() * 2.0 + &inv_w;
+            let p = sort_key.argsort();
+            let es = flat_e.take(&p);
+            (p, es, None)
+        }
+    };
     let tok_sorted = flat_tok.take(&perm);
 
     let counts = Tensor::ones(&[n_assign]).segment_sum(&e_sorted, n_experts_total);
     let starts = counts.cumsum() - &counts;
     let pos_in_sorted = Tensor::arange(0.0, n_assign as f64, 1.0);
     let slot_in_e = &pos_in_sorted - &starts.take(&e_sorted);
-    let keep = slot_in_e.lt_scalar(cap_send as f64);
+    let cap_ok = slot_in_e.lt_scalar(cap_send as f64);
+    let keep = match &valid_sorted {
+        Some(vs) => cap_ok.logical_and(vs),
+        None => cap_ok,
+    };
 
     let valid_dest =
         e_sorted.to_f32() * (cap_send as f64) + slot_in_e.clamp(0.0, (cap_send - 1) as f64);
@@ -635,7 +954,7 @@ fn moe_all_to_all_dispatch_core(
         Tensor::full(&[n_assign], total_slots as f64, Dtype::I32).scatter_set(0, &perm, &dest_idx);
 
     let x_dt = x.dtype();
-    let quantize_x = w_dtype.is_fp8_or_fp4() && cfg.native_fp8_dot;
+    let quantize_x = pre_quantize_x;
     let use_fp8_a2a = ep_size > 1
         && quantize_x
         && x_dt == Dtype::BF16

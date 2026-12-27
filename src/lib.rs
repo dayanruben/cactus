@@ -117,7 +117,8 @@ pub mod prelude {
         RmsNorm, RoPE, RolloutConfig, RolloutKvCache, Sequential, batch_fused_apply,
         chunked_cross_entropy, chunked_cross_entropy_indexed, chunked_cross_entropy_indexed_tn,
         chunked_cross_entropy_tn, chunked_cross_entropy_with_softcap, chunked_lm_head_loss,
-        chunked_lm_head_loss_tn, moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
+        chunked_lm_head_loss_tn, moe_geglu_dispatch, moe_geglu_dispatch_scaled,
+        moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
         moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
     };
     pub use crate::optim::{

@@ -764,3 +764,159 @@ fn test_slice_cotangent_coalescing_exact() {
         }
     }
 }
+
+#[test]
+fn test_moe_geglu_dispatch_scaled_matches_dense_forward_and_grad() {
+    let _eng = cpu_engine();
+    manual_seed(123);
+
+    let s_tok = 32;
+    let h = 16;
+    let inter = 24;
+    let n_experts = 8;
+    let k = 2;
+
+    let x = randn(&[s_tok, h]) * 0.25;
+    let router_w = randn(&[h, n_experts]) * 0.25;
+    let w_gu = randn(&[n_experts, h, 2 * inter]) * 0.2;
+    let w_dn = randn(&[n_experts, inter, h]) * 0.2;
+    let gate_bias = randn(&[n_experts, inter]) * 0.1;
+
+    // Mask out the last 6 tokens as padding to verify valid-mask sorting and zeroing.
+    let valid_vals: Vec<f32> = (0..s_tok).map(|i| if i < s_tok - 6 { 1.0 } else { 0.0 }).collect();
+    let valid = Tensor::from_f32(&valid_vals, &[s_tok]);
+
+    // Per-expert detached scales matching pre-quantized FP8 weights (w_q = w / s, grad = d(w_q) / s).
+    let sw_gu_v: Vec<f32> = (0..n_experts).map(|e| 0.5_f32 + 0.125 * (e as f32)).collect();
+    let sw_dn_v: Vec<f32> = (0..n_experts).map(|e| 1.25_f32 - 0.0625 * (e as f32)).collect();
+    let sw_gu = Tensor::from_f32(&sw_gu_v, &[n_experts, 1, 1]);
+    let sw_dn = Tensor::from_f32(&sw_dn_v, &[n_experts, 1, 1]);
+    let w_gu_q = &w_gu / &sw_gu;
+    let w_dn_q = &w_dn / &sw_dn;
+
+    let cfg = MoeDispatchConfig::default().capacity_factor(3.0);
+    let cfg_remat = cfg.remat_mlp(true);
+
+    let v_ref = valid.clone();
+    let sw_gu_ref = sw_gu.clone();
+    let sw_dn_ref = sw_dn.clone();
+    let sparse_loss_fn = move |(x, rw, wgu_q, wdn_q, gb): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+        let logits = x.matmul(&rw);
+        let (vals, idx) = logits.top_k(k);
+        let weights = vals.softmax();
+        let y = moe_geglu_dispatch_scaled(
+            &x,
+            &idx,
+            &weights,
+            &wgu_q,
+            &wdn_q,
+            Some(&gb),
+            Some(&v_ref),
+            Some(&sw_gu_ref),
+            Some(&sw_dn_ref),
+            n_experts,
+            1,
+            None,
+            cfg,
+        );
+        (&y * &y).mean()
+    };
+
+    let v_rem = valid.clone();
+    let sw_gu_rem = sw_gu.clone();
+    let sw_dn_rem = sw_dn.clone();
+    let remat_loss_fn = move |(x, rw, wgu_q, wdn_q, gb): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+        let logits = x.matmul(&rw);
+        let (vals, idx) = logits.top_k(k);
+        let weights = vals.softmax();
+        let y = moe_geglu_dispatch_scaled(
+            &x,
+            &idx,
+            &weights,
+            &wgu_q,
+            &wdn_q,
+            Some(&gb),
+            Some(&v_rem),
+            Some(&sw_gu_rem),
+            Some(&sw_dn_rem),
+            n_experts,
+            1,
+            None,
+            cfg_remat,
+        );
+        (&y * &y).mean()
+    };
+
+    let v_den = valid.clone();
+    let dense_loss_fn = move |(x, rw, wgu, wdn, gb): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+        let logits = x.matmul(&rw);
+        let (vals, idx) = logits.top_k(k);
+        let weights = vals.softmax() * v_den.unsqueeze(1);
+        let oh = idx.one_hot(n_experts);
+        let routing = (&oh * &weights.unsqueeze(2)).sum_axis(1);
+        let gu = einsum("sh,ehi->sei", &[&x, &wgu]);
+        let g = gu.slice_axis(2, 0, inter) + gb.unsqueeze(0);
+        let u = gu.slice_axis(2, inter, 2 * inter);
+        let act = &(jacobi::nn::gelu(&g) * u) * &routing.unsqueeze(2);
+        let y = einsum("sei,eih->sh", &[&act, &wdn]);
+        (&y * &y).mean()
+    };
+
+    let params_q = (
+        x.clone(),
+        router_w.clone(),
+        w_gu_q.clone(),
+        w_dn_q.clone(),
+        gate_bias.clone(),
+    );
+    let params_d = (
+        x.clone(),
+        router_w.clone(),
+        w_gu.clone(),
+        w_dn.clone(),
+        gate_bias.clone(),
+    );
+    let (ls, (gx_s, gr_s, gwgu_q, gwdn_q, ggb_s)) = value_and_grad(sparse_loss_fn, &params_q);
+    let (lr, (gx_r, gr_r, gwgu_r, gwdn_r, ggb_r)) = value_and_grad(remat_loss_fn, &params_q);
+    let (ld, (gx_d, gr_d, gwgu_d, gwdn_d, ggb_d)) = value_and_grad(dense_loss_fn, &params_d);
+
+    let gwgu_s = &gwgu_q / &sw_gu;
+    let gwdn_s = &gwdn_q / &sw_dn;
+    let gwgu_rm = &gwgu_r / &sw_gu;
+    let gwdn_rm = &gwdn_r / &sw_dn;
+
+    let ls_v = ls.to_vec_f32().unwrap()[0];
+    let lr_v = lr.to_vec_f32().unwrap()[0];
+    let ld_v = ld.to_vec_f32().unwrap()[0];
+    assert!(
+        (ls_v - ld_v).abs() < 1e-5,
+        "loss mismatch: sparse={ls_v} dense={ld_v}"
+    );
+    assert!(
+        (lr_v - ld_v).abs() < 1e-5,
+        "remat loss mismatch: remat={lr_v} dense={ld_v}"
+    );
+
+    for (name, a, b) in [
+        ("dx", &gx_s, &gx_d),
+        ("drouter", &gr_s, &gr_d),
+        ("dw_gu", &gwgu_s, &gwgu_d),
+        ("dw_dn", &gwdn_s, &gwdn_d),
+        ("dgb", &ggb_s, &ggb_d),
+        ("remat_dx", &gx_r, &gx_d),
+        ("remat_drouter", &gr_r, &gr_d),
+        ("remat_dw_gu", &gwgu_rm, &gwgu_d),
+        ("remat_dw_dn", &gwdn_rm, &gwdn_d),
+        ("remat_dgb", &ggb_r, &ggb_d),
+    ] {
+        let va = a.to_vec_f32().unwrap();
+        let vb = b.to_vec_f32().unwrap();
+        let max_err = va
+            .iter()
+            .zip(&vb)
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "{name} max grad err={max_err}");
+    }
+}
+
